@@ -1,0 +1,1042 @@
+diff --git a/libretrodroid/build.gradle b/libretrodroid/build.gradle
+index f76ae5c..0f003c5 100644
+--- a/libretrodroid/build.gradle
++++ b/libretrodroid/build.gradle
+@@ -61,6 +61,7 @@ publishing {
+         release(MavenPublication) {
+             groupId = 'com.swordfish'
+             artifactId = 'libretrodroid'
++            version = 'ra-1'
+             afterEvaluate {
+                 from components.release
+             }
+diff --git a/libretrodroid/src/main/cpp/CMakeLists.txt b/libretrodroid/src/main/cpp/CMakeLists.txt
+index c880865..85e396f 100644
+--- a/libretrodroid/src/main/cpp/CMakeLists.txt
++++ b/libretrodroid/src/main/cpp/CMakeLists.txt
+@@ -13,6 +13,20 @@ include_directories (${OBOE_DIR}/src)
+ 
+ include_directories("libretro/libretro-common/include")
+ 
++# RetroAchievements (fetched by the build scripts, pinned to a fixed commit)
++file(GLOB RCHEEVOS_SOURCES
++        rcheevos/src/*.c
++        rcheevos/src/api/*.c
++        rcheevos/src/client/*.c
++        rcheevos/src/hash/*.c
++        rcheevos/src/libretro/*.c
++        rcheevos/src/runtime/*.c
++        rcheevos/src/util/*.c
++)
++list(FILTER RCHEEVOS_SOURCES EXCLUDE REGEX "rc_client_(external|raintegration)\\.c$")
++include_directories(rcheevos/include rcheevos/src rcheevos/src/libretro)
++add_definitions("-DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA")
++
+ set (LIBRETRO_COMMON
+         libretro/libretro-common/vfs/vfs_implementation.c
+         libretro/libretro-common/string/stdstring.c
+@@ -89,6 +103,9 @@ add_library(libretrodroid SHARED
+         microphone/microphone.cpp
+         microphone/microphoneinterface.h
+         microphone/microphoneinterface.cpp
++        achievements.h
++        achievements.cpp
++        ${RCHEEVOS_SOURCES}
+         ${LIBRETRO_COMMON}
+ )
+ 
+diff --git a/libretrodroid/src/main/cpp/achievements.cpp b/libretrodroid/src/main/cpp/achievements.cpp
+new file mode 100644
+index 0000000..912c78a
+--- /dev/null
++++ b/libretrodroid/src/main/cpp/achievements.cpp
+@@ -0,0 +1,324 @@
++#include "achievements.h"
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstring>
++
++namespace libretrodroid {
++
++namespace {
++
++// rcheevos gives no user data to these callbacks. Only one session exists at a time.
++const Achievements::CoreAccess* activeCore = nullptr;
++const std::vector<std::pair<std::string, int>>* activeFiles = nullptr;
++
++void getCoreMemoryInfo(uint32_t id, rc_libretro_core_memory_info_t* info) {
++    info->data = static_cast<uint8_t*>(activeCore->getMemoryData(id));
++    info->size = activeCore->getMemorySize(id);
++}
++
++std::string baseName(const std::string& path) {
++    auto separator = path.find_last_of("/\\");
++    return separator == std::string::npos ? path : path.substr(separator + 1);
++}
++
++// Reads with pread so that the offset shared with the core's own descriptor is never moved.
++struct HashFile {
++    int fd;
++    FILE* file;
++    int64_t position;
++};
++
++void* openFile(const char* path) {
++    if (activeFiles != nullptr) {
++        for (int pass = 0; pass < 2; pass++) {
++            for (const auto& entry : *activeFiles) {
++                bool matches = pass == 0
++                    ? entry.first == path
++                    : baseName(entry.first) == baseName(path);
++                if (matches) return new HashFile { entry.second, nullptr, 0 };
++            }
++        }
++    }
++
++    FILE* file = fopen(path, "rb");
++    return file != nullptr ? new HashFile { -1, file, 0 } : nullptr;
++}
++
++void seekFile(void* handle, int64_t offset, int origin) {
++    auto* file = static_cast<HashFile*>(handle);
++    if (file->file != nullptr) {
++        fseeko(file->file, offset, origin);
++        return;
++    }
++
++    if (origin == SEEK_SET) {
++        file->position = offset;
++    } else if (origin == SEEK_CUR) {
++        file->position += offset;
++    } else {
++        struct stat info {};
++        fstat(file->fd, &info);
++        file->position = info.st_size + offset;
++    }
++}
++
++int64_t tellFile(void* handle) {
++    auto* file = static_cast<HashFile*>(handle);
++    return file->file != nullptr ? ftello(file->file) : file->position;
++}
++
++size_t readFile(void* handle, void* buffer, size_t requestedBytes) {
++    auto* file = static_cast<HashFile*>(handle);
++    if (file->file != nullptr) return fread(buffer, 1, requestedBytes, file->file);
++
++    size_t total = 0;
++    while (total < requestedBytes) {
++        ssize_t count = pread(file->fd, static_cast<char*>(buffer) + total,
++                              requestedBytes - total, file->position);
++        if (count <= 0) break;
++        total += count;
++        file->position += count;
++    }
++    return total;
++}
++
++void closeFile(void* handle) {
++    auto* file = static_cast<HashFile*>(handle);
++    if (file->file != nullptr) fclose(file->file);
++    delete file;
++}
++
++std::string orEmpty(const char* value) {
++    return value != nullptr ? value : "";
++}
++
++} // namespace
++
++Achievements::Achievements(AchievementsConfig newConfig, CoreAccess newCoreAccess)
++    : config(std::move(newConfig)), coreAccess(std::move(newCoreAccess)) {
++    activeCore = &coreAccess;
++    activeFiles = &config.virtualFiles;
++
++    client = rc_client_create(&readMemory, &serverCall);
++    rc_client_set_userdata(client, this);
++    rc_client_set_event_handler(client, &handleEvent);
++    rc_client_set_allow_background_memory_reads(client, 0);
++    rc_client_set_hardcore_enabled(client, config.hardcore ? 1 : 0);
++
++    rc_hash_callbacks_t hashCallbacks {};
++    hashCallbacks.filereader.open = &openFile;
++    hashCallbacks.filereader.seek = &seekFile;
++    hashCallbacks.filereader.tell = &tellFile;
++    hashCallbacks.filereader.read = &readFile;
++    hashCallbacks.filereader.close = &closeFile;
++    rc_client_set_hash_callbacks(client, &hashCallbacks);
++
++    if (config.hardcore && !rc_libretro_is_system_allowed(coreAccess.coreName.c_str(), config.consoleId)) {
++        disableHardcore(coreAccess.coreName);
++    }
++}
++
++Achievements::~Achievements() {
++    // Pending callbacks belong to the client and are discarded with it.
++    pending.clear();
++    rc_client_destroy(client);
++    rc_libretro_memory_destroy(&memory);
++
++    for (const auto& entry : config.virtualFiles) {
++        close(entry.second);
++    }
++
++    activeCore = nullptr;
++    activeFiles = nullptr;
++}
++
++void Achievements::start() {
++    rc_client_begin_login_with_token(client, config.username.c_str(), config.token.c_str(),
++                                     &onLogin, this);
++}
++
++void Achievements::onLogin(int result, const char* errorMessage, rc_client_t* client, void* userdata) {
++    auto* self = static_cast<Achievements*>(userdata);
++    if (result != RC_OK) {
++        self->failed = true;
++        self->emit(AchievementEvent::ERROR, "login", orEmpty(errorMessage));
++        return;
++    }
++
++    // The core memory must be mapped before rcheevos validates the achievement addresses.
++    self->initializeMemory();
++
++    rc_client_begin_identify_and_load_game(client, self->config.consoleId,
++                                           self->config.gamePath.c_str(), nullptr, 0,
++                                           &onGameLoaded, self);
++}
++
++void Achievements::onGameLoaded(int result, const char* errorMessage, rc_client_t* client, void* userdata) {
++    auto* self = static_cast<Achievements*>(userdata);
++    if (result != RC_OK) {
++        self->failed = true;
++        auto type = result == RC_NO_GAME_LOADED
++            ? AchievementEvent::GAME_UNSUPPORTED
++            : AchievementEvent::ERROR;
++        self->emit(type, "load", orEmpty(errorMessage));
++        return;
++    }
++
++    self->gameLoaded = true;
++
++    const rc_client_game_t* game = rc_client_get_game_info(client);
++    rc_client_user_game_summary_t summary {};
++    rc_client_get_user_game_summary(client, &summary);
++
++    char progress[64];
++    snprintf(progress, sizeof(progress), "%u/%u",
++             summary.num_unlocked_achievements, summary.num_promoted_achievements);
++
++    self->emit(AchievementEvent::GAME_LOADED, orEmpty(game->title), progress, orEmpty(game->badge_url));
++}
++
++void Achievements::initializeMemory() {
++    if (memoryReady) {
++        rc_libretro_memory_destroy(&memory);
++    }
++    memoryReady = rc_libretro_memory_init(&memory, coreAccess.memoryMap,
++                                          &getCoreMemoryInfo, config.consoleId) != 0;
++}
++
++uint32_t Achievements::readMemory(uint32_t address, uint8_t* buffer, uint32_t numBytes, rc_client_t* client) {
++    auto* self = static_cast<Achievements*>(rc_client_get_userdata(client));
++    if (!self->memoryReady) return 0;
++    return rc_libretro_memory_read(&self->memory, address, buffer, numBytes);
++}
++
++void Achievements::serverCall(const rc_api_request_t* request, rc_client_server_callback_t callback,
++                              void* callbackData, rc_client_t* client) {
++    auto* self = static_cast<Achievements*>(rc_client_get_userdata(client));
++    int id = self->nextRequestId++;
++    self->pending[id] = PendingRequest { callback, callbackData };
++    self->requests.push_back(AchievementRequest {
++        id,
++        orEmpty(request->url),
++        orEmpty(request->post_data),
++        orEmpty(request->content_type),
++    });
++}
++
++void Achievements::respond(int requestId, int httpStatus, const std::string& body) {
++    auto found = pending.find(requestId);
++    if (found == pending.end()) return;
++
++    PendingRequest request = found->second;
++    pending.erase(found);
++
++    rc_api_server_response_t response {};
++    response.body = body.c_str();
++    response.body_length = body.size();
++    // A status of 0 means the request never reached the server, so it can be retried.
++    response.http_status_code = httpStatus > 0
++        ? httpStatus
++        : RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
++
++    request.callback(&response, request.callbackData);
++}
++
++void Achievements::handleEvent(const rc_client_event_t* event, rc_client_t* client) {
++    auto* self = static_cast<Achievements*>(rc_client_get_userdata(client));
++
++    switch (event->type) {
++        case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
++            self->emit(AchievementEvent::UNLOCKED,
++                       orEmpty(event->achievement->title),
++                       orEmpty(event->achievement->description),
++                       orEmpty(event->achievement->badge_url));
++            break;
++        case RC_CLIENT_EVENT_GAME_COMPLETED: {
++            const rc_client_game_t* game = rc_client_get_game_info(client);
++            self->emit(AchievementEvent::GAME_COMPLETED, orEmpty(game->title));
++            break;
++        }
++        case RC_CLIENT_EVENT_LEADERBOARD_STARTED:
++            self->emit(AchievementEvent::LEADERBOARD_STARTED, orEmpty(event->leaderboard->title));
++            break;
++        case RC_CLIENT_EVENT_LEADERBOARD_FAILED:
++            self->emit(AchievementEvent::LEADERBOARD_FAILED, orEmpty(event->leaderboard->title));
++            break;
++        case RC_CLIENT_EVENT_LEADERBOARD_SUBMITTED:
++            self->emit(AchievementEvent::LEADERBOARD_SUBMITTED,
++                       orEmpty(event->leaderboard->title),
++                       orEmpty(event->leaderboard->tracker_value));
++            break;
++        case RC_CLIENT_EVENT_SERVER_ERROR:
++            self->emit(AchievementEvent::ERROR, "server", orEmpty(event->server_error->error_message));
++            break;
++        case RC_CLIENT_EVENT_DISCONNECTED:
++            self->emit(AchievementEvent::DISCONNECTED, "");
++            break;
++        case RC_CLIENT_EVENT_RECONNECTED:
++            self->emit(AchievementEvent::RECONNECTED, "");
++            break;
++        default:
++            break;
++    }
++}
++
++void Achievements::doFrame() {
++    rc_client_do_frame(client);
++}
++
++void Achievements::idle() {
++    rc_client_idle(client);
++}
++
++void Achievements::reset() {
++    rc_client_reset(client);
++}
++
++bool Achievements::isHardcoreActive() const {
++    // Restrictions are lifted when nothing can be unlocked anyway.
++    return !failed && rc_client_get_hardcore_enabled(client) != 0;
++}
++
++void Achievements::checkCoreSetting(const std::string& key, const std::string& value) {
++    if (!isHardcoreActive()) return;
++
++    // rcheevos keeps separate lists for rules of any system and rules of a single one.
++    const rc_disallowed_setting_t* lists[] = {
++        rc_libretro_get_disallowed_settings(coreAccess.coreName.c_str()),
++        rc_libretro_get_disallowed_settings_for_system(coreAccess.coreName.c_str(), config.consoleId),
++    };
++
++    for (const rc_disallowed_setting_t* disallowed : lists) {
++        if (disallowed != nullptr && !rc_libretro_is_setting_allowed(disallowed, key.c_str(), value.c_str())) {
++            disableHardcore(key + "=" + value);
++            return;
++        }
++    }
++}
++
++void Achievements::disableHardcore(const std::string& reason) {
++    rc_client_set_hardcore_enabled(client, 0);
++    emit(AchievementEvent::HARDCORE_DISABLED, "hardcore", reason);
++}
++
++void Achievements::emit(AchievementEvent::Type type, const std::string& title,
++                        const std::string& description, const std::string& imageUrl) {
++    events.push_back(AchievementEvent { type, title, description, imageUrl });
++}
++
++std::deque<AchievementRequest> Achievements::takeRequests() {
++    std::deque<AchievementRequest> result;
++    result.swap(requests);
++    return result;
++}
++
++std::deque<AchievementEvent> Achievements::takeEvents() {
++    std::deque<AchievementEvent> result;
++    result.swap(events);
++    return result;
++}
++
++} // namespace libretrodroid
+diff --git a/libretrodroid/src/main/cpp/achievements.h b/libretrodroid/src/main/cpp/achievements.h
+new file mode 100644
+index 0000000..6c5598e
+--- /dev/null
++++ b/libretrodroid/src/main/cpp/achievements.h
+@@ -0,0 +1,139 @@
++/*
++ *     RetroAchievements support for LibretroDroid, built on rcheevos' rc_client.
++ *
++ *     This program is free software: you can redistribute it and/or modify
++ *     it under the terms of the GNU General Public License as published by
++ *     the Free Software Foundation, either version 3 of the License, or
++ *     (at your option) any later version.
++ */
++
++#ifndef LIBRETRODROID_ACHIEVEMENTS_H
++#define LIBRETRODROID_ACHIEVEMENTS_H
++
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <libretro.h>
++
++extern "C" {
++#include "rc_client.h"
++#include "rc_hash.h"
++#include "rc_libretro.h"
++}
++
++namespace libretrodroid {
++
++struct AchievementRequest {
++    int id;
++    std::string url;
++    std::string postData;
++    std::string contentType;
++};
++
++struct AchievementEvent {
++    // Keep in sync with AchievementEvent.Type in Kotlin.
++    enum Type {
++        GAME_LOADED = 0,
++        UNLOCKED = 1,
++        GAME_COMPLETED = 2,
++        GAME_UNSUPPORTED = 3,
++        ERROR = 4,
++        HARDCORE_DISABLED = 5,
++        LEADERBOARD_STARTED = 6,
++        LEADERBOARD_FAILED = 7,
++        LEADERBOARD_SUBMITTED = 8,
++        DISCONNECTED = 9,
++        RECONNECTED = 10,
++    };
++
++    Type type;
++    std::string title;
++    std::string description;
++    std::string imageUrl;
++};
++
++struct AchievementsConfig {
++    std::string username;
++    std::string token;
++    uint32_t consoleId = 0;
++    bool hardcore = false;
++    // Path (or virtual path) of the game file, used for identification.
++    std::string gamePath;
++    // Virtual paths backed by file descriptors. Ownership of the descriptors is transferred.
++    std::vector<std::pair<std::string, int>> virtualFiles;
++};
++
++/**
++ * Not thread safe: every method must be called from the thread which runs the core.
++ * HTTP requests are queued and have to be executed by the host, which answers with respond().
++ */
++class Achievements {
++public:
++    struct CoreAccess {
++        void* (*getMemoryData)(unsigned id);
++        size_t (*getMemorySize)(unsigned id);
++        std::string coreName;
++        // May be null when the core did not provide one.
++        const retro_memory_map* memoryMap;
++    };
++
++    Achievements(AchievementsConfig config, CoreAccess coreAccess);
++    ~Achievements();
++
++    Achievements(const Achievements&) = delete;
++    Achievements& operator=(const Achievements&) = delete;
++
++    void start();
++    void doFrame();
++    void idle();
++    void reset();
++
++    void respond(int requestId, int httpStatus, const std::string& body);
++
++    /** Disables hardcore if the current value of a core option is not allowed by RetroAchievements. */
++    void checkCoreSetting(const std::string& key, const std::string& value);
++    bool isHardcoreActive() const;
++
++    std::deque<AchievementRequest> takeRequests();
++    std::deque<AchievementEvent> takeEvents();
++
++private:
++    struct PendingRequest {
++        rc_client_server_callback_t callback;
++        void* callbackData;
++    };
++
++    static uint32_t readMemory(uint32_t address, uint8_t* buffer, uint32_t numBytes, rc_client_t* client);
++    static void serverCall(const rc_api_request_t* request, rc_client_server_callback_t callback,
++                           void* callbackData, rc_client_t* client);
++    static void handleEvent(const rc_client_event_t* event, rc_client_t* client);
++    static void onLogin(int result, const char* errorMessage, rc_client_t* client, void* userdata);
++    static void onGameLoaded(int result, const char* errorMessage, rc_client_t* client, void* userdata);
++
++    void initializeMemory();
++    void disableHardcore(const std::string& reason);
++    void emit(AchievementEvent::Type type, const std::string& title,
++              const std::string& description = "", const std::string& imageUrl = "");
++
++    AchievementsConfig config;
++    CoreAccess coreAccess;
++    rc_client_t* client = nullptr;
++    rc_libretro_memory_regions_t memory {};
++    bool memoryReady = false;
++    bool gameLoaded = false;
++    bool failed = false;
++
++    int nextRequestId = 1;
++    std::map<int, PendingRequest> pending;
++    std::deque<AchievementRequest> requests;
++    std::deque<AchievementEvent> events;
++};
++
++} // namespace libretrodroid
++
++#endif // LIBRETRODROID_ACHIEVEMENTS_H
+diff --git a/libretrodroid/src/main/cpp/environment.cpp b/libretrodroid/src/main/cpp/environment.cpp
+index 272d147..6da06e3 100644
+--- a/libretrodroid/src/main/cpp/environment.cpp
++++ b/libretrodroid/src/main/cpp/environment.cpp
+@@ -48,6 +48,8 @@ void Environment::deinitialize() {
+     hw_context_destroy = nullptr;
+ 
+     retro_disk_control_callback = nullptr;
++    memoryDescriptors.clear();
++    memoryMap = retro_memory_map {};
+ 
+     savesDirectory = std::string();
+     systemDirectory = std::string();
+@@ -227,6 +229,15 @@ bool Environment::callback_environment(unsigned cmd, void *data) {
+ 
+ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
+     switch (cmd) {
++        case RETRO_ENVIRONMENT_SET_MEMORY_MAPS: {
++            // The descriptor array is only guaranteed to live during this call, so copy it.
++            auto* map = static_cast<const struct retro_memory_map*>(data);
++            memoryDescriptors.assign(map->descriptors, map->descriptors + map->num_descriptors);
++            memoryMap.descriptors = memoryDescriptors.data();
++            memoryMap.num_descriptors = memoryDescriptors.size();
++            return true;
++        }
++
+         case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+             *((bool*) data) = true;
+             return true;
+diff --git a/libretrodroid/src/main/cpp/environment.h b/libretrodroid/src/main/cpp/environment.h
+index bac343d..eed1fc4 100644
+--- a/libretrodroid/src/main/cpp/environment.h
++++ b/libretrodroid/src/main/cpp/environment.h
+@@ -86,6 +86,11 @@ public:
+ 
+     struct retro_disk_control_callback* getRetroDiskControlCallback() const;
+ 
++    /** Null when the core did not declare a memory map. */
++    const retro_memory_map* getMemoryMap() const {
++        return memoryMap.num_descriptors > 0 ? &memoryMap : nullptr;
++    }
++
+     int getPixelFormat() const;
+     bool isUseHwAcceleration() const;
+     bool isUseSharedContext() const;
+@@ -121,6 +126,8 @@ private:
+     retro_hw_context_reset_t hw_context_reset = nullptr;
+     retro_hw_context_reset_t hw_context_destroy = nullptr;
+     struct retro_disk_control_callback *retro_disk_control_callback = nullptr;
++    std::vector<retro_memory_descriptor> memoryDescriptors;
++    retro_memory_map memoryMap {};
+ 
+     std::string savesDirectory;
+     std::string systemDirectory;
+diff --git a/libretrodroid/src/main/cpp/libretrodroid.cpp b/libretrodroid/src/main/cpp/libretrodroid.cpp
+index 83c2098..87980a6 100644
+--- a/libretrodroid/src/main/cpp/libretrodroid.cpp
++++ b/libretrodroid/src/main/cpp/libretrodroid.cpp
+@@ -118,7 +118,35 @@ void LibretroDroid::changeDisk(unsigned int index) {
+     }
+ }
+ 
++void LibretroDroid::startAchievements(AchievementsConfig config) {
++    if (!core || initializationStage == InitializationStage::New) {
++        throw std::logic_error("A game must be loaded before starting achievements");
++    }
++
++    struct retro_system_info system_info {};
++    core->retro_get_system_info(&system_info);
++
++    achievements = std::make_unique<Achievements>(
++        std::move(config),
++        Achievements::CoreAccess {
++            core->retro_get_memory_data,
++            core->retro_get_memory_size,
++            system_info.library_name != nullptr ? system_info.library_name : "",
++            Environment::getInstance().getMemoryMap(),
++        }
++    );
++
++    for (const auto& variable : Environment::getInstance().getVariables()) {
++        achievements->checkCoreSetting(variable.key, variable.value);
++    }
++
++    achievements->start();
++}
++
+ void LibretroDroid::updateVariable(const Variable& variable) {
++    if (achievements) {
++        achievements->checkCoreSetting(variable.key, variable.value);
++    }
+     Environment::getInstance().updateVariable(variable.key, variable.value);
+ }
+ 
+@@ -135,8 +163,16 @@ void LibretroDroid::setControllerType(unsigned int port, unsigned int type) {
+ }
+ 
+ bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
++    if (achievements && achievements->isHardcoreActive()) {
++        LOGE("Loading states is not allowed in hardcore mode");
++        return false;
++    }
+     SharedContext::Scope context(sharedContext.get(), SharedContext::Target::Core);
+-    return core->retro_unserialize(data, size);
++    bool result = core->retro_unserialize(data, size);
++    if (result && achievements) {
++        achievements->reset();
++    }
++    return result;
+ }
+ 
+ bool LibretroDroid::unserializeSRAM(int8_t* data, size_t size) {
+@@ -414,6 +450,8 @@ void LibretroDroid::destroy() {
+ 
+     if (audio) audio->stop();
+     input = nullptr;
++    // Holds pointers into the core memory, so it goes away before the game is unloaded.
++    achievements = nullptr;
+ 
+     {
+         SharedContext::Scope context(sharedContext.get(), SharedContext::Target::Core);
+@@ -483,6 +521,9 @@ bool LibretroDroid::step() {
+         SharedContext::Scope context(sharedContext.get(), SharedContext::Target::Core);
+         for (size_t i = 0; i < frames * frameSpeed; i++) {
+             core->retro_run();
++            if (achievements) {
++                achievements->doFrame();
++            }
+         }
+     }
+ 
+@@ -594,6 +635,9 @@ uintptr_t LibretroDroid::handleGetCurrentFrameBuffer() {
+ void LibretroDroid::reset() {
+     SharedContext::Scope context(sharedContext.get(), SharedContext::Target::Core);
+     core->retro_reset();
++    if (achievements) {
++        achievements->reset();
++    }
+ }
+ 
+ std::vector<int8_t> LibretroDroid::serializeState() {
+@@ -610,6 +654,10 @@ void LibretroDroid::resetCheat() {
+ }
+ 
+ void LibretroDroid::setCheat(unsigned index, bool enabled, const std::string& code) {
++    if (enabled && achievements && achievements->isHardcoreActive()) {
++        LOGE("Cheats are not allowed in hardcore mode");
++        return;
++    }
+     core->retro_cheat_set(index, enabled, Utils::cloneToCString(code));
+ }
+ 
+diff --git a/libretrodroid/src/main/cpp/libretrodroid.h b/libretrodroid/src/main/cpp/libretrodroid.h
+index 1eccad2..7f50f99 100644
+--- a/libretrodroid/src/main/cpp/libretrodroid.h
++++ b/libretrodroid/src/main/cpp/libretrodroid.h
+@@ -45,6 +45,7 @@
+ #include "renderers/es2/imagerendereres2.h"
+ #include "renderers/es3/imagerendereres3.h"
+ #include "utils/rect.h"
++#include "achievements.h"
+ 
+ namespace libretrodroid {
+ 
+@@ -84,6 +85,9 @@ public:
+ 
+     void reset();
+ 
++    void startAchievements(AchievementsConfig config);
++    Achievements* getAchievements() { return achievements.get(); }
++
+     void loadGameFromPath(const std::string &gamePath);
+     void loadGameFromBytes(const int8_t *data, size_t size);
+     void loadGameFromVirtualFiles(std::vector<VFSFile> virtualFiles);
+@@ -181,6 +185,7 @@ private:
+     std::unique_ptr<FPSSync> fpsSync;
+     std::unique_ptr<Input> input;
+     std::unique_ptr<Rumble> rumble;
++    std::unique_ptr<Achievements> achievements;
+ };
+ 
+ } //namespace libretrodroid
+diff --git a/libretrodroid/src/main/cpp/libretrodroidjni.cpp b/libretrodroid/src/main/cpp/libretrodroidjni.cpp
+index a57de3e..43244ae 100644
+--- a/libretrodroid/src/main/cpp/libretrodroidjni.cpp
++++ b/libretrodroid/src/main/cpp/libretrodroidjni.cpp
+@@ -549,6 +549,105 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setRumbleE
+     LibretroDroid::getInstance().setRumbleEnabled(enabled);
+ }
+ 
++// Server strings are UTF-8, which NewStringUTF does not accept in general, so pass raw bytes.
++static jbyteArray toByteArray(JNIEnv* env, const std::string& value) {
++    jbyteArray result = env->NewByteArray(value.size());
++    env->SetByteArrayRegion(result, 0, value.size(), reinterpret_cast<const jbyte*>(value.data()));
++    return result;
++}
++
++JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_startAchievements(
++    JNIEnv* env,
++    jclass obj,
++    jstring username,
++    jstring token,
++    jint consoleId,
++    jboolean hardcore,
++    jstring gamePath,
++    jobjectArray virtualPaths,
++    jintArray virtualDescriptors
++) {
++    try {
++        AchievementsConfig config;
++        config.username = JniString(env, username).stdString();
++        config.token = JniString(env, token).stdString();
++        config.consoleId = consoleId;
++        config.hardcore = hardcore;
++        config.gamePath = JniString(env, gamePath).stdString();
++
++        jsize count = env->GetArrayLength(virtualDescriptors);
++        std::vector<jint> descriptors(count);
++        env->GetIntArrayRegion(virtualDescriptors, 0, count, descriptors.data());
++        for (int i = 0; i < count; i++) {
++            auto path = (jstring) env->GetObjectArrayElement(virtualPaths, i);
++            config.virtualFiles.emplace_back(JniString(env, path).stdString(), descriptors[i]);
++        }
++
++        LibretroDroid::getInstance().startAchievements(std::move(config));
++    } catch (std::exception &exception) {
++        // Achievements are optional: never take the game down with them.
++        LOGE("Error in startAchievements: %s", exception.what());
++    }
++}
++
++JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_idleAchievements(
++    JNIEnv* env,
++    jclass obj
++) {
++    auto achievements = LibretroDroid::getInstance().getAchievements();
++    if (achievements) achievements->idle();
++}
++
++JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_isHardcoreActive(
++    JNIEnv* env,
++    jclass obj
++) {
++    auto achievements = LibretroDroid::getInstance().getAchievements();
++    return achievements && achievements->isHardcoreActive() ? JNI_TRUE : JNI_FALSE;
++}
++
++JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_respondAchievementRequest(
++    JNIEnv* env,
++    jclass obj,
++    jint requestId,
++    jint httpStatus,
++    jbyteArray body
++) {
++    auto achievements = LibretroDroid::getInstance().getAchievements();
++    if (!achievements) return;
++
++    std::string content(env->GetArrayLength(body), '\0');
++    env->GetByteArrayRegion(body, 0, content.size(), reinterpret_cast<jbyte*>(&content[0]));
++    achievements->respond(requestId, httpStatus, content);
++}
++
++JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_drainAchievements(
++    JNIEnv* env,
++    jclass obj,
++    jobject callbacks
++) {
++    auto achievements = LibretroDroid::getInstance().getAchievements();
++    if (!achievements) return;
++
++    jclass callbacksClass = env->GetObjectClass(callbacks);
++    jmethodID onRequest = env->GetMethodID(callbacksClass, "onAchievementRequest", "(I[B[B[B)V");
++    jmethodID onEvent = env->GetMethodID(callbacksClass, "onAchievementEvent", "(I[B[B[B)V");
++
++    for (const auto& request : achievements->takeRequests()) {
++        env->PushLocalFrame(8);
++        env->CallVoidMethod(callbacks, onRequest, (jint) request.id, toByteArray(env, request.url),
++                            toByteArray(env, request.postData), toByteArray(env, request.contentType));
++        env->PopLocalFrame(nullptr);
++    }
++
++    for (const auto& event : achievements->takeEvents()) {
++        env->PushLocalFrame(8);
++        env->CallVoidMethod(callbacks, onEvent, (jint) event.type, toByteArray(env, event.title),
++                            toByteArray(env, event.description), toByteArray(env, event.imageUrl));
++        env->PopLocalFrame(nullptr);
++    }
++}
++
+ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setFrameSpeed(
+     JNIEnv* env,
+     jclass obj,
+diff --git a/libretrodroid/src/main/java/com/swordfish/libretrodroid/LibretroDroid.java b/libretrodroid/src/main/java/com/swordfish/libretrodroid/LibretroDroid.java
+index 7f7da44..d76a607 100644
+--- a/libretrodroid/src/main/java/com/swordfish/libretrodroid/LibretroDroid.java
++++ b/libretrodroid/src/main/java/com/swordfish/libretrodroid/LibretroDroid.java
+@@ -112,6 +112,26 @@ public class LibretroDroid {
+         void onRumbleEvent(int port, float strengthWeak, float strengthStrong);
+     }
+ 
++    /** Strings are passed as UTF-8 bytes. */
++    public interface AchievementCallbacks {
++        void onAchievementRequest(int id, byte[] url, byte[] postData, byte[] contentType);
++        void onAchievementEvent(int type, byte[] title, byte[] description, byte[] imageUrl);
++    }
++
++    public static native void startAchievements(
++        String username,
++        String token,
++        int consoleId,
++        boolean hardcore,
++        String gamePath,
++        String[] virtualPaths,
++        int[] virtualDescriptors
++    );
++    public static native void idleAchievements();
++    public static native boolean isHardcoreActive();
++    public static native void respondAchievementRequest(int requestId, int httpStatus, byte[] body);
++    public static native void drainAchievements(AchievementCallbacks callbacks);
++
+     public static native boolean step(NativeCallbacks callbacks);
+ 
+     public static native float getAspectRatio();
+diff --git a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/Achievements.kt b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/Achievements.kt
+new file mode 100644
+index 0000000..549e251
+--- /dev/null
++++ b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/Achievements.kt
+@@ -0,0 +1,39 @@
++package com.swordfish.libretrodroid.session
++
++/** RetroAchievements credentials and options for a session. */
++data class AchievementsConfig(
++    val username: String,
++    val token: String,
++    val consoleId: Int,
++    val hardcore: Boolean,
++)
++
++/** An HTTP request the host has to perform and answer with respondAchievementRequest. */
++data class AchievementHttpRequest(
++    val id: Int,
++    val url: String,
++    val postData: String,
++    val contentType: String,
++)
++
++data class AchievementEvent(
++    val type: Type,
++    val title: String,
++    val description: String,
++    val imageUrl: String,
++) {
++    // Same order as the native enum.
++    enum class Type {
++        GAME_LOADED,
++        UNLOCKED,
++        GAME_COMPLETED,
++        GAME_UNSUPPORTED,
++        ERROR,
++        HARDCORE_DISABLED,
++        LEADERBOARD_STARTED,
++        LEADERBOARD_FAILED,
++        LEADERBOARD_SUBMITTED,
++        DISCONNECTED,
++        RECONNECTED,
++    }
++}
+diff --git a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidRenderer.kt b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidRenderer.kt
+index 9db04ec..9467d76 100644
+--- a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidRenderer.kt
++++ b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidRenderer.kt
+@@ -21,6 +21,7 @@ import kotlin.time.Duration
+ internal class LibretroDroidRenderer(
+     glesVersion: SessionConfig.GlesVersion,
+     private val callbacks: LibretroDroid.NativeCallbacks,
++    private val achievementCallbacks: LibretroDroid.AchievementCallbacks,
+     private val onError: (Throwable) -> Unit,
+ ) {
+     private val egl = EglSession(glesVersion)
+@@ -101,6 +102,7 @@ internal class LibretroDroidRenderer(
+                 if (renderTarget == null || !running) return
+                 try {
+                     egl.swapRequested = LibretroDroid.step(callbacks)
++                    LibretroDroid.drainAchievements(achievementCallbacks)
+                     requestFrame()
+                 } catch (error: Throwable) {
+                     onError(error)
+diff --git a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidSession.kt b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidSession.kt
+index 6fa213a..4922e65 100644
+--- a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidSession.kt
++++ b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/LibretroDroidSession.kt
+@@ -15,6 +15,8 @@ import com.swordfish.libretrodroid.RumbleEvent
+ import com.swordfish.libretrodroid.Variable
+ import com.swordfish.libretrodroid.toNativeShader
+ import kotlinx.coroutines.channels.BufferOverflow
++import kotlinx.coroutines.channels.Channel
++import kotlinx.coroutines.flow.receiveAsFlow
+ import kotlinx.coroutines.flow.MutableSharedFlow
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.asSharedFlow
+@@ -36,6 +38,27 @@ object LibretroDroidSession {
+     private val callbacks = LibretroDroid.NativeCallbacks { port, weak, strong ->
+         rumble.tryEmit(RumbleEvent(port, weak, strong))
+     }
++    // Channels rather than shared flows: nothing may be lost before the host starts collecting.
++    private val achievementRequestChannel = Channel<AchievementHttpRequest>(Channel.UNLIMITED)
++    private val achievementEventChannel = Channel<AchievementEvent>(Channel.UNLIMITED)
++    val achievementRequests = achievementRequestChannel.receiveAsFlow()
++    val achievementEvents = achievementEventChannel.receiveAsFlow()
++
++    private val achievementCallbacks = object : LibretroDroid.AchievementCallbacks {
++        override fun onAchievementRequest(id: Int, url: ByteArray, postData: ByteArray, contentType: ByteArray) {
++            achievementRequestChannel.trySend(
++                AchievementHttpRequest(id, url.decodeToString(), postData.decodeToString(), contentType.decodeToString())
++            )
++        }
++
++        override fun onAchievementEvent(type: Int, title: ByteArray, description: ByteArray, imageUrl: ByteArray) {
++            val eventType = AchievementEvent.Type.values().getOrNull(type) ?: return
++            achievementEventChannel.trySend(
++                AchievementEvent(eventType, title.decodeToString(), description.decodeToString(), imageUrl.decodeToString())
++            )
++        }
++    }
++
+     @Volatile private var activeRenderer: LibretroDroidRenderer? = null
+ 
+     private lateinit var eglManager: EGLManager
+@@ -65,7 +88,7 @@ object LibretroDroidSession {
+         teardown = CountDownLatch(1)
+         mutableState.value = SessionState.Initializing
+ 
+-        val renderer = LibretroDroidRenderer(config.glesVersion, callbacks, ::fail)
++        val renderer = LibretroDroidRenderer(config.glesVersion, callbacks, achievementCallbacks, ::fail)
+         renderer.registerEGLContextCallback(object : GLRenderer.EGLContextCallback {
+             override fun onEGLContextCreated(eglManager: EGLManager) {
+                 LibretroDroidSession.eglManager = eglManager
+@@ -176,6 +199,25 @@ object LibretroDroidSession {
+         execute { LibretroDroid.changeDisk(index) }
+     }
+ 
++    fun respondAchievementRequest(id: Int, httpStatus: Int, body: ByteArray) {
++        send {
++            LibretroDroid.respondAchievementRequest(id, httpStatus, body)
++            LibretroDroid.drainAchievements(achievementCallbacks)
++        }
++    }
++
++    /** Keeps the server session alive and retries pending unlocks while no frames are running. */
++    fun idleAchievements() {
++        send {
++            LibretroDroid.idleAchievements()
++            LibretroDroid.drainAchievements(achievementCallbacks)
++        }
++    }
++
++    suspend fun isHardcoreActive(): Boolean {
++        return execute { LibretroDroid.isHardcoreActive() }
++    }
++
+     fun sendKeyEvent(action: Int, keyCode: Int, port: Int = 0) {
+         send { LibretroDroid.onKeyEvent(port, action, keyCode) }
+     }
+@@ -231,6 +273,13 @@ object LibretroDroidSession {
+         LibretroDroid.setRumbleEnabled(config.rumbleEventsEnabled)
+         LibretroDroid.setViewportAlignment(config.viewportAlignment.value)
+ 
++        // Must be duplicated before the originals are handed over to the core.
++        val achievementFiles = (config.game as? SessionConfig.GameSource.VirtualFiles)
++            ?.takeIf { config.achievements != null }
++            ?.files
++            ?.map { it.virtualPath to it.fileDescriptor.dup().detachFd() }
++            .orEmpty()
++
+         when (val game = config.game) {
+             is SessionConfig.GameSource.Path -> LibretroDroid.loadGameFromPath(game.path)
+             is SessionConfig.GameSource.Bytes -> LibretroDroid.loadGameFromBytes(game.bytes)
+@@ -256,6 +305,29 @@ object LibretroDroidSession {
+                 }
+             }
+         }
++
++        // Started after the state restore above, which hardcore mode would otherwise reject.
++        startAchievements(achievementFiles)
++    }
++
++    private fun startAchievements(virtualFiles: List<Pair<String, Int>>) {
++        val achievements = config.achievements ?: return
++        val gamePath = when (val game = config.game) {
++            is SessionConfig.GameSource.Path -> game.path
++            is SessionConfig.GameSource.VirtualFiles -> game.files.first().virtualPath
++            is SessionConfig.GameSource.Bytes -> return
++        }
++
++        LibretroDroid.startAchievements(
++            achievements.username,
++            achievements.token,
++            achievements.consoleId,
++            achievements.hardcore,
++            gamePath,
++            virtualFiles.map { it.first }.toTypedArray(),
++            virtualFiles.map { it.second }.toIntArray(),
++        )
++        LibretroDroid.drainAchievements(achievementCallbacks)
+     }
+ 
+     const val MOTION_SOURCE_DPAD = LibretroDroid.MOTION_SOURCE_DPAD
+diff --git a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/SessionConfig.kt b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/SessionConfig.kt
+index d7585cb..bc2a105 100644
+--- a/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/SessionConfig.kt
++++ b/libretrodroid/src/main/java/com/swordfish/libretrodroid/session/SessionConfig.kt
+@@ -23,6 +23,7 @@ data class SessionConfig(
+     // TODO... Refresh rate can change in the lifecycle of a session and should be dynamic.
+     val refreshRate: Float,
+     val language: String = Locale.getDefault().language,
++    val achievements: AchievementsConfig? = null,
+ ) {
+     enum class GlesVersion(val value: Int) {
+         GLES_2(2),

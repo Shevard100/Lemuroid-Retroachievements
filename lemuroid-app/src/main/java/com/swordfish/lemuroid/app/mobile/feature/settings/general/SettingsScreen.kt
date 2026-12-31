@@ -75,6 +75,7 @@ private fun SettingsScreenContent(
             scanInProgress = scanInProgress,
         )
         GeneralSettings()
+        RetroAchievementsSettings()
         InputSettings(navController = navController)
         MiscSettings(
             indexingInProgress = indexingInProgress,

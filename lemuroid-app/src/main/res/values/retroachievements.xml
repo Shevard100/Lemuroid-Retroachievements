@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="retroachievements_login">Log in</string>
+    <string name="retroachievements_login_description">Unlock achievements while you play</string>
+    <string name="retroachievements_logout">Log out</string>
+    <string name="retroachievements_logged_as">Logged in as %1$s</string>
+    <string name="retroachievements_username">Username</string>
+    <string name="retroachievements_password">Password</string>
+    <string name="retroachievements_hardcore">Hardcore mode</string>
+    <string name="retroachievements_hardcore_description">No loading of save states. The server only counts it for approved emulators. Applies to the next game.</string>
+    <string name="retroachievements_game_loaded">%1$s: %2$s achievements</string>
+    <string name="retroachievements_unlocked">🏆 %1$s\n%2$s</string>
+    <string name="retroachievements_completed">🎉 All achievements of %1$s!</string>
+    <string name="retroachievements_unsupported">No achievements for this game version</string>
+    <string name="retroachievements_error">RetroAchievements: %1$s</string>
+    <string name="retroachievements_hardcore_disabled">Hardcore disabled: %1$s</string>
+    <string name="retroachievements_states_blocked">Loading states is blocked in hardcore mode</string>
+    <string name="retroachievements_leaderboard_started">Leaderboard started: %1$s</string>
+    <string name="retroachievements_leaderboard_failed">Leaderboard failed: %1$s</string>
+    <string name="retroachievements_leaderboard_submitted">%1$s: %2$s submitted</string>
+    <string name="retroachievements_disconnected">Connection lost. Unlocks will be retried while the game is open.</string>
+    <string name="retroachievements_reconnected">All pending unlocks were sent</string>
+</resources>

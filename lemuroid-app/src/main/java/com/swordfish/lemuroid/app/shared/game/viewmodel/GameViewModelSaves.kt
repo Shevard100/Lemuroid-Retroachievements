@@ -26,6 +26,7 @@ class GameViewModelSaves(
     private val statesManager: StatesManager,
     private val statesPreviewManager: StatesPreviewManager,
     private val sideEffects: GameViewModelSideEffects,
+    private val achievements: GameViewModelAchievements,
 ) {
     private var currentQuickSave: SaveState? = null
 
@@ -51,7 +52,14 @@ class GameViewModelSaves(
             }
     }
 
+    private suspend fun isBlockedByHardcore(): Boolean {
+        if (!achievements.hardcoreRequested || !LibretroDroidSession.isHardcoreActive()) return false
+        sideEffects.showToast(appContext.getString(R.string.retroachievements_states_blocked))
+        return true
+    }
+
     suspend fun loadSlot(index: Int) {
+        if (isBlockedByHardcore()) return
         try {
             statesManager.getSlotSave(game, systemCoreConfig.coreID, index)?.let {
                 val loaded = loadSaveState(it)
@@ -72,7 +80,8 @@ class GameViewModelSaves(
 
     suspend fun captureSaveSnapshot(): SaveSnapshot {
         val sramState = LibretroDroidSession.serializeSRAM()
-        val autoSaveState = if (isAutoSaveEnabled()) getCurrentSaveState() else null
+        val autoSaveState =
+            if (isAutoSaveEnabled() && !achievements.hardcoreRequested) getCurrentSaveState() else null
         return SaveSnapshot(sramState, autoSaveState)
     }
 
@@ -124,6 +133,7 @@ class GameViewModelSaves(
     }
 
     suspend fun loadQuickSave() {
+        if (isBlockedByHardcore()) return
         loadSaveState(currentQuickSave ?: return)
         sideEffects.showToast(appContext.getString(R.string.game_toast_quick_save_loaded))
     }

@@ -15,7 +15,7 @@ android {
     defaultConfig {
         versionCode = 257
         versionName = "1.18.0" // Always remember to update Cores Tag!
-        applicationId = "com.swordfish.lemuroid"
+        applicationId = "com.swordfish.lemuroid.ra"
     }
     flavorDimensions += listOf("opensource", "cores")
 

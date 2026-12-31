@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="retroachievements_login">Entrar</string>
+    <string name="retroachievements_login_description">Desbloqueie conquistas enquanto joga</string>
+    <string name="retroachievements_logout">Sair da conta</string>
+    <string name="retroachievements_logged_as">Conectado como %1$s</string>
+    <string name="retroachievements_username">Usuário</string>
+    <string name="retroachievements_password">Senha</string>
+    <string name="retroachievements_hardcore">Modo hardcore</string>
+    <string name="retroachievements_hardcore_description">Sem carregar estados salvos. O servidor só o contabiliza para emuladores aprovados. Vale a partir do próximo jogo.</string>
+    <string name="retroachievements_game_loaded">%1$s: %2$s conquistas</string>
+    <string name="retroachievements_unlocked">🏆 %1$s\n%2$s</string>
+    <string name="retroachievements_completed">🎉 Todas as conquistas de %1$s!</string>
+    <string name="retroachievements_unsupported">Sem conquistas para esta versão do jogo</string>
+    <string name="retroachievements_error">RetroAchievements: %1$s</string>
+    <string name="retroachievements_hardcore_disabled">Hardcore desativado: %1$s</string>
+    <string name="retroachievements_states_blocked">Carregar estados é bloqueado no modo hardcore</string>
+    <string name="retroachievements_leaderboard_started">Placar iniciado: %1$s</string>
+    <string name="retroachievements_leaderboard_failed">Placar falhou: %1$s</string>
+    <string name="retroachievements_leaderboard_submitted">%1$s: %2$s enviado</string>
+    <string name="retroachievements_disconnected">Conexão perdida. Os desbloqueios serão reenviados enquanto o jogo estiver aberto.</string>
+    <string name="retroachievements_reconnected">Desbloqueios pendentes enviados</string>
+</resources>

@@ -9,6 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.swordfish.lemuroid.app.mobile.feature.game.GameService
 import com.swordfish.lemuroid.app.mobile.feature.settings.SettingsManager
+import com.swordfish.lemuroid.app.shared.game.viewmodel.GameViewModelAchievements
 import com.swordfish.lemuroid.app.shared.game.viewmodel.GameViewModelInput
 import com.swordfish.lemuroid.app.shared.game.viewmodel.GameViewModelSaves
 import com.swordfish.lemuroid.app.shared.game.viewmodel.GameViewModelSideEffects
@@ -88,6 +89,8 @@ class BaseGameScreenViewModel(
             sideEffects,
             viewModelScope,
         )
+    private val achievements =
+        GameViewModelAchievements(appContext, game, system, systemCoreConfig, sideEffects)
     private val saves =
         GameViewModelSaves(
             appContext,
@@ -99,6 +102,7 @@ class BaseGameScreenViewModel(
             statesManager,
             statesPreviewManager,
             sideEffects,
+            achievements,
         )
 
     data class GameState(
@@ -132,7 +136,7 @@ class BaseGameScreenViewModel(
             gameLoader.load(
                 appContext,
                 game,
-                requestLoadSave && settingsManager.autoSave(),
+                requestLoadSave && settingsManager.autoSave() && !achievements.hardcoreRequested,
                 systemCoreConfig,
             )
 
@@ -142,7 +146,13 @@ class BaseGameScreenViewModel(
                 .first()
                 .gameData
 
-        val config = GameSessionConfig.build(appContext, data, systemCoreConfig, settingsManager)
+        val config =
+            GameSessionConfig
+                .build(appContext, data, systemCoreConfig, settingsManager)
+                .copy(achievements = achievements.config)
+
+        // Collecting starts before the session so that no request waits for the first resume.
+        viewModelScope.launch { achievements.run() }
 
         LibretroDroidSession.create(config, data.saveRAMData, data.initialState)
 
@@ -280,6 +290,7 @@ class BaseGameScreenViewModel(
             runCatching {
                 saves.writeSaveSnapshot(saves.captureSaveSnapshot())
             }
+            achievements.flush()
             sideEffects.requestSuccessfulFinish()
         }
     }
