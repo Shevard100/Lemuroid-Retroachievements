@@ -90,7 +90,7 @@ class BaseGameScreenViewModel(
             viewModelScope,
         )
     private val achievements =
-        GameViewModelAchievements(appContext, game, system, systemCoreConfig, sideEffects)
+        GameViewModelAchievements(appContext, game, system, systemCoreConfig)
     private val saves =
         GameViewModelSaves(
             appContext,
@@ -197,6 +197,8 @@ class BaseGameScreenViewModel(
             mutableState.update { it.copy(busy = false) }
         }
     }
+
+    val achievementNotification get() = achievements.notification
 
     fun getSideEffects(): Flow<GameViewModelSideEffects.UiEffect> = sideEffects.getUiEffects()
 

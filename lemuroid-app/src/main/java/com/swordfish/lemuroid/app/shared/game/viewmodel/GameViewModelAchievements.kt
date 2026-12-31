@@ -15,8 +15,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -27,11 +31,16 @@ class GameViewModelAchievements(
     private val game: Game,
     private val system: GameSystem,
     private val systemCoreConfig: SystemCoreConfig,
-    private val sideEffects: GameViewModelSideEffects,
 ) {
     // Outlives the view model, so that unlocks sent while leaving the game are not cancelled.
     private val requestScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight: MutableSet<Job> = ConcurrentHashMap.newKeySet()
+
+    private val pendingNotifications = Channel<String>(Channel.UNLIMITED)
+    private val currentNotification = MutableStateFlow<String?>(null)
+
+    /** The message to display at the top of the game screen, if any. */
+    val notification: StateFlow<String?> = currentNotification.asStateFlow()
 
     /** Null when the user is not logged in or the system is not supported. */
     val config: AchievementsConfig? by lazy { buildConfig() }
@@ -70,6 +79,8 @@ class GameViewModelAchievements(
                 LibretroDroidSession.achievementEvents.collect { showEvent(it) }
             }
 
+            launch { showNotifications() }
+
             while (true) {
                 delay(IDLE_INTERVAL_MILLIS)
                 LibretroDroidSession.idleAchievements()
@@ -80,6 +91,16 @@ class GameViewModelAchievements(
     suspend fun flush() {
         withTimeoutOrNull(FLUSH_TIMEOUT_MILLIS) {
             inFlight.toList().joinAll()
+        }
+    }
+
+    // One at a time, so that simultaneous unlocks do not hide each other.
+    private suspend fun showNotifications() {
+        for (message in pendingNotifications) {
+            currentNotification.value = message
+            delay(NOTIFICATION_DURATION_MILLIS)
+            currentNotification.value = null
+            delay(NOTIFICATION_GAP_MILLIS)
         }
     }
 
@@ -113,11 +134,13 @@ class GameViewModelAchievements(
                 AchievementEvent.Type.RECONNECTED ->
                     appContext.getString(R.string.retroachievements_reconnected)
             }
-        sideEffects.showToast(message)
+        pendingNotifications.trySend(message)
     }
 
     companion object {
         private const val IDLE_INTERVAL_MILLIS = 1000L
         private const val FLUSH_TIMEOUT_MILLIS = 5000L
+        private const val NOTIFICATION_DURATION_MILLIS = 3000L
+        private const val NOTIFICATION_GAP_MILLIS = 300L
     }
 }
